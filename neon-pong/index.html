@@ -1,0 +1,719 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Neon Pong</title>
+<meta name="description" content="Neon cyberpunk Pong — defend your end against a clever AI opponent">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--background); color: var(--foreground); font-family: ui-monospace, "JetBrainsMono Nerd Font", monospace; }
+  canvas { display: block; }
+  #hud { position: fixed; inset: 16px 20px auto 20px; display: flex; justify-content: space-between; font-size: 20px; pointer-events: none; }
+  .screen { position: fixed; inset: 0; display: none; place-items: center; text-align: center; pointer-events: none; background: color-mix(in srgb, var(--background) 45%, transparent); }
+  .screen.show { display: grid; }
+  .screen > div { padding: 28px 44px; border-radius: 14px; background: color-mix(in srgb, var(--background) 88%, transparent); border: 1px solid color-mix(in srgb, var(--foreground) 14%, transparent); }
+  .screen button, .screen [data-click] { pointer-events: auto; }
+  .screen h1 { margin: 0 0 16px; font-size: 64px; letter-spacing: 4px; color: var(--accent); }
+  .screen p { margin: 8px 0; font-size: 18px; }
+  .key { color: var(--accent); }
+  .dim { color: color-mix(in srgb, var(--foreground) 55%, var(--background)); }
+  #help table { margin: 12px auto; border-spacing: 20px 6px; font-size: 18px; text-align: left; }
+</style>
+<!-- three.js 0.180 and its bloom passes, as one global THREE. Game Vibes keeps
+     three.min.js beside the games, since a page opened from a file can load a
+     script next to it but not a module. -->
+<script src="../three.min.js"></script>
+</head>
+<body>
+<div id="hud">
+  <span>AI <span id="score-ai">0</span></span>
+  <span class="dim">NEON PONG</span>
+  <span><span id="score">0</span> YOU</span>
+  <span class="dim">BEST <span id="best">—</span></span>
+</div>
+
+<div id="title" class="screen show"><div>
+  <h1>Neon Pong</h1>
+  <p>Neon cyberpunk Pong. Keep the ball out of your end and score on the AI. First to 7 wins.</p>
+  <p><span class="key">←</span> <span class="key">→</span> or <span class="key">A</span> <span class="key">D</span> to move your paddle · <span class="key">Space</span> to start</p>
+  <p>Press <span class="key">R</span> any time to restart</p>
+  <p class="dim">? for all controls</p>
+</div></div>
+
+<div id="paused" class="screen"><div>
+  <h1>PAUSED</h1>
+  <p>Press <span class="key">Esc</span> to resume</p>
+  <p>Press <span class="key">R</span> to restart</p>
+  <p class="leave">Press <span class="key">Q</span> to go back to Game Vibes</p>
+</div></div>
+
+<div id="over" class="screen"><div>
+  <h1 id="over-title">GAME OVER</h1>
+  <p id="over-detail"></p>
+  <p id="over-best" class="key"></p>
+  <p>Press <span class="key">Space</span> or <span class="key">R</span> to play again</p>
+</div></div>
+
+<div id="help" class="screen"><div>
+  <h1>CONTROLS</h1>
+  <table>
+    <tr><td class="key">← → / A D</td><td>Move your paddle</td></tr>
+    <tr><td class="key">R</td><td>Restart the round</td></tr>
+    <tr><td class="key">Space</td><td>Start, play again</td></tr>
+    <tr><td class="key">Esc / P</td><td>Pause, resume, back to all games</td></tr>
+    <tr><td class="key">M</td><td>Sound on or off</td></tr>
+    <tr><td class="key">?</td><td>This help</td></tr>
+  </table>
+  <p class="dim">Press any key to close</p>
+</div></div>
+
+<script type="module">
+
+// =============================================================================
+// SETTINGS — change these.
+// NAME namespaces saved data. PALETTE is the desktop's theme, which Game Vibes hands the game
+// as it opens; the colours written here only stand in without one, so leave them and take
+// every colour in the game from PALETTE.
+// =============================================================================
+const NAME = 'neon-pong';
+const PALETTE = themed({
+  mode: 'dark',
+  background: '#1a1b26', foreground: '#a9b1d6', accent: '#7aa2f7', muted: '#414868',
+  red: '#f7768e', green: '#9ece6a', yellow: '#e0af68', blue: '#7aa2f7', magenta: '#ad8ee6', cyan: '#449dab', orange: '#eb927b',
+});
+const BEST_IS = 'higher';                 // 'lower' for times and move counts: then only a won round can set it
+const formatScore = value => Math.floor(value).toLocaleString();
+const KEY_REPEAT = false;                 // true: a held move key repeats, for cursors on boards and cards
+
+// =============================================================================
+// THE FRAME, PART ONE: what the game builds on. Keep it; change only ACTIONS, the camera,
+// the lights and the fog. The game may use: renderer, scene, camera, sun, fitCamera, saved,
+// random, isHeld, wasPressed, pointer, wasClicked, pick, pickPlane, sound, noise,
+// score, best, state, shake, $. Names starting with _ are the frame's alone.
+// =============================================================================
+
+// omarchy-games-vibes-launch opens the game as index.html#palette=<the current theme as JSON>, and
+// `omarchy agent look page --theme` does the same for another theme. #seed=1 replays the same round.
+function launchParam(name) {
+  return new URLSearchParams(location.hash.slice(1)).get(name);
+}
+
+function themed(fallback) {
+  let current = {};
+  try { current = JSON.parse(launchParam('palette') ?? '{}'); } catch {}
+  const palette = { ...fallback };
+  for (const key of Object.keys(fallback)) {
+    const value = current[key];
+    if (key === 'mode' ? value === 'light' || value === 'dark' : /^#[0-9a-f]{6}$/i.test(value ?? '')) palette[key] = value;
+  }
+  return palette;
+}
+
+for (const [key, value] of Object.entries(PALETTE)) document.documentElement.style.setProperty(`--${key}`, value);
+
+// Saved data. Storage can fail or hold junk; the game must still run.
+const saved = {
+  get(key, fallback) { try { const v = JSON.parse(localStorage.getItem(`omarchy-game:${NAME}:${key}`)); return v ?? fallback; } catch { return fallback; } },
+  set(key, value) { try { localStorage.setItem(`omarchy-game:${NAME}:${key}`, JSON.stringify(value)); } catch {} },
+};
+
+// Seeded randomness, so #seed=1 plays the same round on every run.
+let _seed = Number(launchParam('seed') ?? Date.now()) >>> 0;
+function random() {
+  _seed = (_seed + 0x6d2b79f5) >>> 0;
+  let t = Math.imul(_seed ^ (_seed >>> 15), _seed | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+
+// Without WebGL nothing can draw, so say so in the window rather than show a title screen that never starts.
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+} catch (error) {
+  for (const screen of document.querySelectorAll('.screen, #hud')) screen.remove();
+  document.body.insertAdjacentHTML('beforeend', '<div class="screen show"><div><h1>NO 3D</h1><p>This game needs WebGL, and the browser could not start it on this computer.</p><p class="dim"></p></div></div>');
+  document.querySelector('.screen .dim').textContent = error.message;
+  throw error;
+}
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(PALETTE.background);
+scene.fog = new THREE.Fog(PALETTE.background, 30, 70);
+
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 200);
+
+// Lit this way, a MeshStandardMaterial shows close to its PALETTE colour in dark and light themes alike.
+const _light = PALETTE.mode === 'light';
+scene.add(new THREE.HemisphereLight('#ffffff', PALETTE.background, _light ? 0.7 : 0.9));
+const sun = new THREE.DirectionalLight('#ffffff', _light ? 1.2 : 1.5);
+sun.position.set(6, 15, 8);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+Object.assign(sun.shadow.camera, { left: -20, right: 20, top: 20, bottom: -20, near: 1, far: 50 });
+scene.add(sun);
+
+// Aim the camera down at a width × depth area around target, tilted from the horizontal, and back it
+// off until all four corners of the area are inside the window with a margin. Call it from resized().
+function fitCamera(width, depth, { tilt = 0.9, target = [0, 0, 0], margin = 0.9 } = {}) {
+  const corners = [[-1, -1], [1, -1], [-1, 1], [1, 1]].map(([x, z]) => new THREE.Vector3(target[0] + x * width / 2, target[1], target[2] + z * depth / 2));
+  const place = distance => {
+    camera.position.set(target[0], target[1] + distance * Math.sin(tilt), target[2] + distance * Math.cos(tilt));
+    camera.lookAt(...target);
+    camera.updateMatrixWorld();
+  };
+  const fits = () => corners.every(corner => {
+    if (corner.clone().applyMatrix4(camera.matrixWorldInverse).z >= 0) return false;   // behind the camera
+    const p = corner.clone().project(camera);
+    return Math.abs(p.x) <= margin && Math.abs(p.y) <= margin;
+  });
+  let near = 0.5, far = 1000;
+  for (let i = 0; i < 40; i++) {
+    const distance = (near + far) / 2;
+    place(distance);
+    if (fits()) far = distance; else near = distance;
+  }
+  place(far);
+}
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  if (typeof resized === 'function') resized();
+});
+
+// Keys. isHeld() is what is down now. wasPressed() is what went down since it was last asked: once per
+// frame for the screens, and once per simulation step inside update(), so a press is never lost or doubled.
+const ACTIONS = {
+  left: ['ArrowLeft', 'KeyA'], right: ['ArrowRight', 'KeyD'], up: ['ArrowUp', 'KeyW'], down: ['ArrowDown', 'KeyS'],
+  action: ['Space', 'Enter'], pause: ['Escape', 'KeyP'], leave: ['KeyQ'], mute: ['KeyM'], help: ['Slash'],
+  restart: ['KeyR'],
+};
+const _held = new Set(), _pressed = new Set(), _stepPressed = new Set();
+let _inStep = false;
+const isHeld = action => ACTIONS[action].some(code => _held.has(code));
+const wasPressed = action => ACTIONS[action].some(code => (_inStep ? _stepPressed : _pressed).has(code));
+addEventListener('keydown', event => {
+  if (Object.values(ACTIONS).flat().includes(event.code)) event.preventDefault();
+  const moving = ['left', 'right', 'up', 'down'].some(action => ACTIONS[action].includes(event.code));
+  if (!event.repeat || (KEY_REPEAT && moving)) { _pressed.add(event.code); _stepPressed.add(event.code); }
+  _held.add(event.code);
+  _unlockSound();
+});
+addEventListener('keyup', event => _held.delete(event.code));
+addEventListener('blur', () => _held.clear());
+
+// The mouse, for games that want it. pointer.x/y run -1..1 across the window; wasClicked(button) works
+// like wasPressed (0 left, 1 middle, 2 right); pick(objects) is the nearest hit under the pointer, or null.
+const pointer = new THREE.Vector2(), _clicks = new Set(), _stepClicks = new Set(), _raycaster = new THREE.Raycaster();
+const wasClicked = (button = 0) => (_inStep ? _stepClicks : _clicks).has(button);
+renderer.domElement.addEventListener('pointermove', event => pointer.set(event.clientX / innerWidth * 2 - 1, -(event.clientY / innerHeight) * 2 + 1));
+renderer.domElement.addEventListener('pointerdown', event => { _clicks.add(event.button); _stepClicks.add(event.button); _unlockSound(); });
+renderer.domElement.addEventListener('contextmenu', event => event.preventDefault());
+document.addEventListener('mousedown', event => { if (event.target.closest('button')) event.preventDefault(); });  // a clicked button must not keep focus for Space
+function pick(objects) {
+  _raycaster.setFromCamera(pointer, camera);
+  return _raycaster.intersectObjects(objects, true)[0] ?? null;
+}
+function pickPlane(y = 0) {
+  _raycaster.setFromCamera(pointer, camera);
+  return _raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -y), new THREE.Vector3());
+}
+
+// Sound, synthesized so the game stays one file. Browsers allow it only after a key press or click.
+let _audio = null, _muted = saved.get('muted', false);
+function _unlockSound() {
+  try { _audio ??= new AudioContext(); _audio.resume(); } catch {}
+}
+function sound(freq = 440, seconds = 0.1, type = 'square', slideTo = freq, volume = 0.15) {
+  if (_muted || _audio?.state !== 'running') return;
+  const t = _audio.currentTime, osc = _audio.createOscillator(), gain = _audio.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t);
+  osc.frequency.exponentialRampToValueAtTime(Math.max(1, slideTo), t + seconds);
+  gain.gain.setValueAtTime(volume, t);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t + seconds);
+  osc.connect(gain).connect(_audio.destination);
+  osc.start(t);
+  osc.stop(t + seconds);
+}
+// Noise for knocks, thuds, explosions and mechanical clicks: lower `tone` sounds duller.
+function noise(seconds = 0.15, volume = 0.2, tone = 2000) {
+  if (_muted || _audio?.state !== 'running') return;
+  const t = _audio.currentTime, buffer = _audio.createBuffer(1, Math.ceil(_audio.sampleRate * seconds), _audio.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+  const source = _audio.createBufferSource(), filter = _audio.createBiquadFilter(), gain = _audio.createGain();
+  source.buffer = buffer;
+  filter.type = 'lowpass';
+  filter.frequency.value = tone;
+  gain.gain.setValueAtTime(volume, t);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t + seconds);
+  source.connect(filter).connect(gain).connect(_audio.destination);
+  source.start(t);
+}
+
+const $ = id => document.getElementById(id);
+let state = 'title', score = 0, best = saved.get('best', null), shake = 0;
+let _helpFrom = 'title';
+
+// =============================================================================
+// THE GAME — replace this whole section with your game, keeping its shape:
+//   build()            once, at load: meshes, materials, lights, anything reused
+//   reset()            before every round: put everything back to the start
+//   update(dt)         every fixed step while playing: input, movement, rules
+//   draw(dt, alpha)    optional, every frame in every state: animation and effects that change no rules
+//   resized()          optional, at load and when the window changes: fit the camera
+//   screenInput(code)  optional, keys on the title and end screens; return true to keep a key from starting
+//   score              what the HUD shows; set it as the game goes
+//   random()           use instead of Math.random(), so #seed=1 plays the same round every time
+//   endRound(won, { title, detail })   call when the round is lost (false) or won (true)
+// =============================================================================
+// -----------------------------------------------------------------------------
+// NEON PONG — top-down neon cyberpunk Pong. Field in X/Z at y=0, W x H.
+// Player paddle at +Z (bottom), AI paddle at -Z (top). First to WIN_SCORE wins.
+// -----------------------------------------------------------------------------
+const HALF_W = 6;                 // field half-width (X)
+const HALF_H = 9;                 // field half-length (Z)
+const PADDLE_LEN = 2.4;           // paddle length along X
+const PADDLE_HALF = PADDLE_LEN / 2;
+const PADDLE_THICK = 0.5;         // paddle thickness along Z
+const PADDLE_H = 0.5;             // paddle height (Y)
+const PADDLE_EDGE = 0.9;          // paddle distance from its end wall
+const PADDLE_MAX_X = HALF_W - PADDLE_HALF - 0.05;
+const PADDLE_SPEED = 14;          // player paddle speed
+const PLAYER_Z = HALF_H - PADDLE_EDGE;
+const AI_Z = -(HALF_H - PADDLE_EDGE);
+const BALL_R = 0.28;
+const BALL_START_SPEED = 9;
+const BALL_MAX_SPEED = 20;
+const BALL_SPEEDUP = 0.6;
+const WIN_SCORE = 7;
+const SERVE_PAUSE = 0.75;
+// AI tuning: quick reactions and good prediction, but slower than the player and slightly imprecise.
+const AI_MAX_SPEED = 11.5;
+const AI_REACTION = 0.09;         // seconds between re-targets
+const AI_AIM_ERROR = 0.55;        // random offset on the predicted landing point
+const AI_DEADZONE = 0.12;
+
+const clamp = THREE.MathUtils.clamp;
+const COL_PLAYER = new THREE.Color(PALETTE.accent);
+const COL_AI = new THREE.Color(PALETTE.red);
+const COL_BALL = new THREE.Color(PALETTE.foreground);
+const COL_GRID = new THREE.Color(PALETTE.muted);
+const BG = new THREE.Color(PALETTE.background);
+const FIELD = new THREE.Color(PALETTE.background).lerp(new THREE.Color(PALETTE.foreground), PALETTE.mode === 'light' ? 0.06 : 0.04);
+
+let playerX = 0, aiX = 0;
+let ballX = 0, ballZ = 0, ballVX = 0, ballVZ = 0, ballSpeed = BALL_START_SPEED;
+let scorePlayer = 0, scoreAI = 0;
+let serveTimer = 0, serveDir = 1;
+let ball, playerPaddle, aiPaddle, ballLight;
+let aiTargetX = 0, aiTimer = 0, aiAimError = 0;
+
+// --- neon trail -------------------------------------------------------------
+const TRAIL_N = 24;
+let trail = [];
+let trailMesh;
+const _v = new THREE.Vector3(), _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _s = new THREE.Vector3(), _c = new THREE.Color();
+
+// --- particles --------------------------------------------------------------
+const MAX_PARTICLES = 500;
+let particles = [];
+let particleMesh;
+let pPos, pCol;
+
+// --- bloom ------------------------------------------------------------------
+let composer = null, bloomPass = null;
+
+function build() {
+  scene.fog = null;   // neon stays crisp; no distance haze in a tiny arena
+
+  // base + playfield floors
+  const base = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshBasicMaterial({ color: BG }));
+  base.rotation.x = -Math.PI / 2;
+  base.position.y = -0.02;
+  scene.add(base);
+  const field = new THREE.Mesh(new THREE.PlaneGeometry(HALF_W * 2, HALF_H * 2), new THREE.MeshBasicMaterial({ color: FIELD }));
+  field.rotation.x = -Math.PI / 2;
+  scene.add(field);
+
+  // cyberpunk grid
+  const grid = new THREE.GridHelper(Math.max(HALF_W, HALF_H) * 2, Math.max(HALF_W, HALF_H) * 2, COL_GRID, COL_GRID);
+  grid.position.y = 0.005;
+  grid.scale.set(HALF_W / Math.max(HALF_W, HALF_H), 1, HALF_H / Math.max(HALF_W, HALF_H));
+  scene.add(grid);
+
+  // neon border rails
+  const railMat = new THREE.MeshBasicMaterial({ color: COL_PLAYER });
+  const sideGeo = new THREE.BoxGeometry(0.12, 0.22, HALF_H * 2);
+  for (const x of [-HALF_W, HALF_W]) {
+    const rail = new THREE.Mesh(sideGeo, railMat);
+    rail.position.set(x, 0.1, 0);
+    scene.add(rail);
+  }
+  // neon end lines
+  const endGeo = new THREE.BoxGeometry(HALF_W * 2, 0.14, 0.12);
+  const playerEnd = new THREE.Mesh(endGeo, new THREE.MeshBasicMaterial({ color: COL_PLAYER }));
+  playerEnd.position.set(0, 0.07, HALF_H);
+  scene.add(playerEnd);
+  const aiEnd = new THREE.Mesh(endGeo, new THREE.MeshBasicMaterial({ color: COL_AI }));
+  aiEnd.position.set(0, 0.07, -HALF_H);
+  scene.add(aiEnd);
+
+  // center dashed line
+  const centerLine = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(-HALF_W, 0.01, 0), new THREE.Vector3(HALF_W, 0.01, 0)]),
+    new THREE.LineDashedMaterial({ color: COL_GRID, dashSize: 0.5, gapSize: 0.35, transparent: true, opacity: 0.8 }),
+  );
+  centerLine.computeLineDistances();
+  scene.add(centerLine);
+  // center circle
+  const ring = new THREE.Mesh(new THREE.RingGeometry(1.4, 1.48, 48), new THREE.MeshBasicMaterial({ color: COL_GRID, transparent: true, opacity: 0.6, side: THREE.DoubleSide }));
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.y = 0.01;
+  scene.add(ring);
+
+  // paddles
+  const paddleGeo = new THREE.BoxGeometry(PADDLE_LEN, PADDLE_H, PADDLE_THICK);
+  playerPaddle = new THREE.Mesh(paddleGeo, new THREE.MeshStandardMaterial({ color: COL_PLAYER, emissive: COL_PLAYER, emissiveIntensity: 0.7, roughness: 0.4 }));
+  playerPaddle.position.set(0, PADDLE_H / 2, PLAYER_Z);
+  scene.add(playerPaddle);
+  aiPaddle = new THREE.Mesh(paddleGeo, new THREE.MeshStandardMaterial({ color: COL_AI, emissive: COL_AI, emissiveIntensity: 0.7, roughness: 0.4 }));
+  aiPaddle.position.set(0, PADDLE_H / 2, AI_Z);
+  scene.add(aiPaddle);
+
+  // ball + neon light
+  ball = new THREE.Mesh(new THREE.SphereGeometry(BALL_R, 24, 24), new THREE.MeshStandardMaterial({ color: COL_BALL, emissive: COL_BALL, emissiveIntensity: 0.9, roughness: 0.3 }));
+  ball.position.set(0, BALL_R, 0);
+  scene.add(ball);
+  ballLight = new THREE.PointLight(COL_BALL, 6, 20, 0);
+  ballLight.position.set(0, BALL_R + 0.6, 0);
+  scene.add(ballLight);
+
+  // trail (instanced shrinking neon spheres)
+  trailMesh = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 8, 8), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.85, depthWrite: false }), TRAIL_N);
+  trailMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(TRAIL_N * 3), 3);
+  trailMesh.frustumCulled = false;
+  scene.add(trailMesh);
+
+  // particle bursts
+  pPos = new Float32Array(MAX_PARTICLES * 3);
+  pCol = new Float32Array(MAX_PARTICLES * 3);
+  const pGeo = new THREE.BufferGeometry();
+  pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
+  pGeo.setAttribute('color', new THREE.BufferAttribute(pCol, 3));
+  particleMesh = new THREE.Points(pGeo, new THREE.PointsMaterial({ size: 0.22, sizeAttenuation: true, vertexColors: true, transparent: true, opacity: 0.95, depthWrite: false, blending: PALETTE.mode === 'dark' ? THREE.AdditiveBlending : THREE.NormalBlending }));
+  particleMesh.frustumCulled = false;
+  scene.add(particleMesh);
+
+  // bloom in dark themes; off in light, where it washes everything out
+  if (PALETTE.mode === 'dark' && THREE.EffectComposer) {
+    composer = new THREE.EffectComposer(renderer);
+    composer.addPass(new THREE.RenderPass(scene, camera));
+    bloomPass = new THREE.UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.7, 0.5, 0.15);
+    composer.addPass(bloomPass);
+    composer.addPass(new THREE.OutputPass());
+  }
+}
+
+function resized() {
+  fitCamera(HALF_W * 2 + 2, HALF_H * 2 + 2, { tilt: 0.42, target: [0, 0, 0], margin: 0.95 });
+  if (composer) {
+    composer.setPixelRatio(renderer.getPixelRatio());
+    composer.setSize(innerWidth, innerHeight);
+    if (bloomPass) bloomPass.setSize(innerWidth, innerHeight);
+  }
+}
+
+function reset() {
+  playerX = 0; aiX = 0;
+  ballX = 0; ballZ = 0; ballVX = 0; ballVZ = 0; ballSpeed = BALL_START_SPEED;
+  scorePlayer = 0; scoreAI = 0; score = 0;
+  aiTargetX = 0; aiTimer = 0; aiAimError = 0;
+  serveTimer = SERVE_PAUSE;
+  serveDir = random() < 0.5 ? 1 : -1;
+  trail = []; particles = [];
+  playerPaddle.position.x = 0; aiPaddle.position.x = 0;
+}
+
+// Predict where the ball will cross the AI's paddle line, bouncing off side walls.
+function predictLanding() {
+  let x = ballX, z = ballZ, vx = ballVX, vz = ballVZ;
+  for (let i = 0; i < 300; i++) {
+    x += vx * 0.02; z += vz * 0.02;
+    if (x < -(HALF_W - BALL_R)) { x = -(HALF_W - BALL_R); vx = Math.abs(vx); }
+    if (x > HALF_W - BALL_R) { x = HALF_W - BALL_R; vx = -Math.abs(vx); }
+    if (z <= AI_Z + PADDLE_THICK / 2 + BALL_R) break;
+  }
+  return clamp(x, -PADDLE_MAX_X, PADDLE_MAX_X);
+}
+
+function updateAI(dt) {
+  aiTimer -= dt;
+  if (ballVZ < 0 && ballZ < 0) {                 // ball coming toward the AI
+    if (aiTimer <= 0) {
+      aiTimer = AI_REACTION;
+      aiAimError = (random() * 2 - 1) * AI_AIM_ERROR;
+      aiTargetX = clamp(predictLanding() + aiAimError, -PADDLE_MAX_X, PADDLE_MAX_X);
+    }
+  } else {
+    aiTargetX = 0;                                // drift back to the middle
+  }
+  const diff = aiTargetX - aiX;
+  if (Math.abs(diff) > AI_DEADZONE) aiX += clamp(diff, -AI_MAX_SPEED * dt, AI_MAX_SPEED * dt);
+  aiX = clamp(aiX, -PADDLE_MAX_X, PADDLE_MAX_X);
+}
+
+function spawnParticles(x, z, color, count, speed) {
+  for (let i = 0; i < count; i++) {
+    if (particles.length >= MAX_PARTICLES) break;
+    const a = random() * Math.PI * 2;
+    const sp = speed * (0.3 + random() * 0.7);
+    particles.push({
+      x, y: PADDLE_H * 0.5 + BALL_R, z,
+      vx: Math.cos(a) * sp, vz: Math.sin(a) * sp, vy: 1.5 + random() * 3,
+      life: 0, max: 0.35 + random() * 0.35, color,
+    });
+  }
+}
+
+function bouncePaddle(paddleX, paddleZ, side, color) {
+  // side = +1 player (bottom, sends ball up), -1 AI (top, sends ball down)
+  const offset = clamp((ballX - paddleX) / (PADDLE_HALF + BALL_R * 0.5), -1, 1);
+  ballSpeed = Math.min(BALL_MAX_SPEED, ballSpeed + BALL_SPEEDUP);
+  let vx = offset * ballSpeed * 0.85;
+  const vzMag = Math.sqrt(Math.max(ballSpeed * ballSpeed - vx * vx, (ballSpeed * 0.4) * (ballSpeed * 0.4)));
+  ballVX = vx;
+  ballVZ = -side * vzMag;
+  ballZ = paddleZ - side * (PADDLE_THICK / 2 + BALL_R);   // nudge out of the paddle
+  shake = 0.3;
+  spawnParticles(ballX, ballZ, color, 20, 6);
+  noise(0.08, 0.18, 2600);
+  sound(side === 1 ? 660 : 520, 0.09, 'square', side === 1 ? 990 : 780, 0.14);
+}
+
+function checkWalls() {
+  if (ballX < -(HALF_W - BALL_R)) { ballX = -(HALF_W - BALL_R); ballVX = Math.abs(ballVX); wallPing(); }
+  else if (ballX > HALF_W - BALL_R) { ballX = HALF_W - BALL_R; ballVX = -Math.abs(ballVX); wallPing(); }
+}
+
+function wallPing() {
+  sound(300, 0.06, 'triangle', 420, 0.09);
+  spawnParticles(ballX, ballZ, COL_BALL, 5, 3);
+}
+
+function checkPaddles() {
+  const playerTop = PLAYER_Z - PADDLE_THICK / 2 - BALL_R;
+  const aiBottom = AI_Z + PADDLE_THICK / 2 + BALL_R;
+  if (ballVZ > 0 && ballZ >= playerTop && ballZ <= PLAYER_Z + PADDLE_THICK / 2 + BALL_R && Math.abs(ballX - playerX) <= PADDLE_HALF + BALL_R) {
+    bouncePaddle(playerX, PLAYER_Z, 1, COL_PLAYER);
+  } else if (ballVZ < 0 && ballZ <= aiBottom && ballZ >= AI_Z - PADDLE_THICK / 2 - BALL_R && Math.abs(ballX - aiX) <= PADDLE_HALF + BALL_R) {
+    bouncePaddle(aiX, AI_Z, -1, COL_AI);
+  }
+}
+
+function moveBall(dt) {
+  const sub = 4, h = dt / sub;
+  for (let s = 0; s < sub; s++) {
+    ballX += ballVX * h; ballZ += ballVZ * h;
+    checkWalls();
+    checkPaddles();
+  }
+}
+
+function launch() {
+  const a = (random() * 2 - 1) * 0.45;
+  ballX = 0; ballZ = 0; ballSpeed = BALL_START_SPEED;
+  ballVX = ballSpeed * Math.sin(a);
+  ballVZ = serveDir * ballSpeed * Math.cos(a);
+}
+
+function onPoint(playerScored) {
+  if (playerScored) { scorePlayer++; } else { scoreAI++; }
+  score = scorePlayer;
+  const scoringSide = playerScored ? PLAYER_Z : AI_Z;
+  spawnParticles(0, scoringSide, playerScored ? COL_PLAYER : COL_AI, 26, 8);
+  noise(0.2, 0.25, 700);
+  sound(playerScored ? 523 : 196, 0.18, 'sawtooth', playerScored ? 784 : 98, 0.18);
+  shake = 0.45;
+  // reset ball, brief pause, serve toward the side that conceded
+  ballX = 0; ballZ = 0; ballVX = 0; ballVZ = 0; ballSpeed = BALL_START_SPEED;
+  serveTimer = SERVE_PAUSE;
+  serveDir = playerScored ? -1 : 1;   // serve toward conceder
+  if (scorePlayer >= WIN_SCORE) return endRound(true, { title: 'YOU WIN', detail: `${scorePlayer} : ${scoreAI} — first to ${WIN_SCORE}` });
+  if (scoreAI >= WIN_SCORE) return endRound(false, { title: 'YOU LOSE', detail: `${scorePlayer} : ${scoreAI} — first to ${WIN_SCORE}` });
+}
+
+function update(dt) {
+  // player paddle, responds immediately, speed-capped, never leaves the field
+  const move = (isHeld('right') ? 1 : 0) - (isHeld('left') ? 1 : 0);
+  playerX = clamp(playerX + move * PADDLE_SPEED * dt, -PADDLE_MAX_X, PADDLE_MAX_X);
+
+  updateAI(dt);
+
+  if (serveTimer > 0) { serveTimer -= dt; if (serveTimer <= 0) launch(); return; }
+
+  moveBall(dt);
+
+  if (ballZ > HALF_H + BALL_R + 0.5) onPoint(false);          // player missed -> AI scores
+  else if (ballZ < -(HALF_H + BALL_R + 0.5)) onPoint(true);   // AI missed -> player scores
+}
+
+// --- drawing (no rules here) ------------------------------------------------
+function updateTrail() {
+  trail.push(new THREE.Vector3(ballX, BALL_R, ballZ));
+  if (trail.length > TRAIL_N + 2) trail.shift();
+  for (let i = 0; i < TRAIL_N; i++) {
+    const p = trail[trail.length - 1 - i];
+    const t = i / TRAIL_N;
+    const scale = p ? BALL_R * 0.9 * (1 - t) : 0;
+    if (p) _v.copy(p); else _v.set(0, -999, 0);
+    _m.compose(_v, _q, _s.set(scale, scale, scale));
+    trailMesh.setMatrixAt(i, _m);
+    _c.copy(COL_BALL).lerp(BG, Math.min(1, t * 1.4));
+    trailMesh.setColorAt(i, _c);
+  }
+  trailMesh.instanceMatrix.needsUpdate = true;
+  if (trailMesh.instanceColor) trailMesh.instanceColor.needsUpdate = true;
+}
+
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life += dt;
+    p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
+    p.vy -= 9 * dt; p.vx *= 0.96; p.vz *= 0.96;
+    if (p.life >= p.max) particles.splice(i, 1);
+  }
+  const n = Math.min(particles.length, MAX_PARTICLES);
+  for (let i = 0; i < n; i++) {
+    const p = particles[i];
+    const fade = Math.max(0, 1 - p.life / p.max);
+    pPos[i * 3] = p.x; pPos[i * 3 + 1] = p.y; pPos[i * 3 + 2] = p.z;
+    pCol[i * 3] = p.color.r * fade; pCol[i * 3 + 1] = p.color.g * fade; pCol[i * 3 + 2] = p.color.b * fade;
+  }
+  particleMesh.geometry.setDrawRange(0, n);
+  particleMesh.geometry.attributes.position.needsUpdate = true;
+  particleMesh.geometry.attributes.color.needsUpdate = true;
+}
+
+function draw(dt) {
+  // ball render + spin
+  ball.position.set(ballX, BALL_R, ballZ);
+  ball.rotation.z -= ballVX * dt * 2;
+  ball.rotation.x += ballVZ * dt * 2;
+  ballLight.position.set(ballX, BALL_R + 0.6, ballZ);
+  // paddles render (positions respond immediately; logic uses the same values)
+  playerPaddle.position.x = playerX;
+  aiPaddle.position.x = aiX;
+  // effects (no rules)
+  updateTrail();
+  updateParticles(dt);
+  // HUD
+  $('score').textContent = String(scorePlayer);
+  $('score-ai').textContent = String(scoreAI);
+  score = scorePlayer;
+}
+
+// R restarts the round at any time.
+addEventListener('keydown', event => {
+  if (event.code === 'KeyR' && !event.repeat && state !== 'help') { event.preventDefault(); startRound(); }
+});
+
+function _render() { if (composer) composer.render(); else renderer.render(scene, camera); }
+
+// =============================================================================
+// THE FRAME, PART TWO: screens, rounds and the loop. Keep it.
+// =============================================================================
+$('best').textContent = best === null ? '—' : formatScore(best);
+
+function show(next) {
+  state = next;
+  for (const id of ['title', 'paused', 'over', 'help']) $(id).classList.toggle('show', id === next || (id === 'over' && next === 'won'));
+}
+
+function startRound() {
+  reset();
+  _stepPressed.clear();               // the key that started the round is not its first move
+  _stepClicks.clear();
+  show('playing');
+  sound(440, 0.12, 'square', 880);
+}
+
+function endRound(won, { title, detail } = {}) {
+  if (state !== 'playing') return;
+  // A first round that scored nothing sets no best worth cheering.
+  const isBest = BEST_IS === 'lower' ? won && (best === null || score < best) : score > (best ?? 0);
+  if (isBest) { best = score; saved.set('best', best); $('best').textContent = formatScore(best); }
+  $('over-title').textContent = title ?? (won ? 'YOU WIN' : 'GAME OVER');
+  $('over-detail').textContent = detail ?? `Score ${formatScore(score)}`;
+  $('over-best').textContent = isBest ? 'New best!' : '';
+  show(won ? 'won' : 'over');
+}
+
+for (const line of document.querySelectorAll('.leave')) line.hidden = history.length <= 1;
+
+// The loop: keys → fixed-step simulation → draw → render. Game rules never run in draw.
+const STEP = 1 / 120, _clock = new THREE.Clock();
+let _accumulator = 0;
+
+function frame() {
+  const dt = Math.min(_clock.getDelta(), 0.1);       // a hidden window must not leap ahead
+
+  if (wasPressed('mute')) { _muted = !_muted; saved.set('muted', _muted); }
+  if (state === 'help') {
+    if (_pressed.size) show(_helpFrom);
+  } else if (wasPressed('help') && state !== 'playing') {
+    _helpFrom = state;
+    show('help');
+  } else if ((state === 'title' || state === 'over' || state === 'won') && wasPressed('pause') && history.length > 1) {
+    history.back();                                      // back to Game Vibes, which opened the game
+  } else if (state === 'title' || state === 'over' || state === 'won') {
+    const kept = typeof screenInput === 'function' && [..._pressed].some(code => screenInput(code));
+    if (!kept && (wasPressed('action') || wasClicked(0))) startRound();
+  } else if (state === 'paused') {
+    if (wasPressed('pause')) show('playing');
+    else if (wasPressed('leave') && history.length > 1) history.back();   // back to Game Vibes, mid-round
+  } else if (wasPressed('pause')) {
+    show('paused');
+  } else {
+    _accumulator += dt;
+    for (let steps = 0; _accumulator >= STEP && steps < 12 && state === 'playing'; steps++) {
+      _inStep = true;
+      update(STEP);
+      _inStep = false;
+      _stepPressed.clear();
+      _stepClicks.clear();
+      _accumulator -= STEP;
+    }
+  }
+  if (state !== 'playing') { _accumulator = 0; _stepPressed.clear(); _stepClicks.clear(); }
+  _pressed.clear();
+  _clicks.clear();
+
+  if (typeof draw === 'function') draw(dt, _accumulator / STEP);
+  $('score').textContent = formatScore(score);
+  shake = Math.max(0, shake - dt);
+  const shakeX = (Math.random() - 0.5) * shake, shakeY = (Math.random() - 0.5) * shake;
+  camera.position.x += shakeX;
+  camera.position.y += shakeY;
+  _render();
+  camera.position.x -= shakeX;
+  camera.position.y -= shakeY;
+}
+
+build();
+if (typeof resized === 'function') resized();
+reset();
+renderer.setAnimationLoop(frame);
+</script>
+</body>
+</html>
